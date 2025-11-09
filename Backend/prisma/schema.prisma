@@ -1,0 +1,196 @@
+// ------------------------------------------------------
+//  Prisma Schema for Uniteo Backend (Social Layer v1)
+// ------------------------------------------------------
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "cockroachdb"
+  url      = env("DATABASE_URL")
+}
+
+// ------------------------------------------------------
+//  User & Profile
+// ------------------------------------------------------
+
+model User {
+  id                      String                   @id @default(uuid())
+  email                   String                   @unique
+  name                    String?
+  password                String?
+  profile                 Profile?
+  posts                   Post[]
+  events                  Event[]                  @relation("UserEvents")
+  attendees               Attendee[]               @relation("UserAttendees")
+  refreshTokens           RefreshToken[]
+  passwordResets          PasswordResetToken[]
+  emailVerificationTokens EmailVerificationToken[]
+
+  // Follows
+  followers Follow[] @relation("UserFollowsFollowing")
+  following Follow[] @relation("UserFollowsFollower")
+
+  // Notifications
+  notifications      Notification[] @relation("UserNotifications")
+  actorNotifications Notification[] @relation("ActorNotifications")
+
+  comments Comment[]
+  likes    Like[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Profile {
+  id        String   @id @default(uuid())
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String   @unique
+  bio       String?
+  avatarUrl String?
+  location  String?
+  mode      String? // "PERSONAL" or "PROFESSIONAL"
+  skills    String[]
+}
+
+// ------------------------------------------------------
+//  Social: Posts, Comments, Likes, Follows
+// ------------------------------------------------------
+
+model Post {
+  id            String         @id @default(uuid())
+  title         String
+  content       String?
+  imageUrl      String?
+  author        User           @relation(fields: [authorId], references: [id])
+  authorId      String
+  comments      Comment[]
+  likes         Like[]
+  createdAt     DateTime       @default(now())
+  notifications Notification[] @relation("PostNotifications")
+}
+
+model Comment {
+  id        String   @id @default(uuid())
+  content   String
+  author    User     @relation(fields: [authorId], references: [id])
+  authorId  String
+  post      Post?    @relation(fields: [postId], references: [id])
+  postId    String?
+  event     Event?   @relation(fields: [eventId], references: [id])
+  eventId   String?
+  createdAt DateTime @default(now())
+}
+
+model Like {
+  id        String   @id @default(uuid())
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+  post      Post?    @relation(fields: [postId], references: [id])
+  postId    String?
+  event     Event?   @relation(fields: [eventId], references: [id])
+  eventId   String?
+  createdAt DateTime @default(now())
+
+  @@unique([userId, postId])
+  @@unique([userId, eventId])
+}
+
+model Follow {
+  id          String   @id @default(uuid())
+  follower    User     @relation("UserFollowsFollower", fields: [followerId], references: [id])
+  followerId  String
+  following   User     @relation("UserFollowsFollowing", fields: [followingId], references: [id])
+  followingId String
+  createdAt   DateTime @default(now())
+
+  @@unique([followerId, followingId])
+}
+
+// ------------------------------------------------------
+//  Events & Attendance
+// ------------------------------------------------------
+
+model Event {
+  id            String         @id @default(uuid())
+  title         String
+  description   String?
+  date          DateTime
+  location      String?
+  bannerUrl     String?
+  host          User           @relation("UserEvents", fields: [hostId], references: [id])
+  hostId        String
+  attendees     Attendee[]
+  comments      Comment[]
+  likes         Like[]
+  createdAt     DateTime       @default(now())
+  notifications Notification[] @relation("EventNotifications")
+}
+
+model Attendee {
+  id       String   @id @default(uuid())
+  user     User     @relation("UserAttendees", fields: [userId], references: [id])
+  userId   String
+  event    Event    @relation(fields: [eventId], references: [id])
+  eventId  String
+  joinedAt DateTime @default(now())
+}
+
+// ------------------------------------------------------
+//  Notifications
+// ------------------------------------------------------
+
+model Notification {
+  id      String  @id @default(uuid())
+  type    String
+  message String
+  read    Boolean @default(false)
+
+  // recipient
+  user   User   @relation("UserNotifications", fields: [userId], references: [id])
+  userId String
+
+  // actor (who triggered it)
+  actor   User?   @relation("ActorNotifications", fields: [actorId], references: [id])
+  actorId String?
+
+  // optional targets
+  post    Post?   @relation("PostNotifications", fields: [postId], references: [id])
+  postId  String?
+  event   Event?  @relation("EventNotifications", fields: [eventId], references: [id])
+  eventId String?
+
+  createdAt DateTime @default(now())
+}
+
+// ------------------------------------------------------
+//  Auth Tokens
+// ------------------------------------------------------
+
+model RefreshToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+}
+
+model PasswordResetToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+}
+
+model EmailVerificationToken {
+  id        String   @id @default(uuid())
+  token     String   @unique
+  user      User     @relation(fields: [userId], references: [id])
+  userId    String
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+}

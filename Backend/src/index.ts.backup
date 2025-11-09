@@ -1,0 +1,562 @@
+import { ApolloServer, gql } from "apollo-server";
+import { PrismaClient } from "@prisma/client";
+import * as bcrypt from "bcrypt";
+import * as jwt from "jsonwebtoken";
+import * as crypto from "crypto";
+import { sendPasswordResetEmail, sendEmailVerificationEmail } from "./utils/email";
+
+const prisma = new PrismaClient();
+const JWT_SECRET = process.env.JWT_SECRET ?? "supersecret_uniteo_key";
+
+/* -----------------------------------------------------
+ *  GraphQL Schema
+ * --------------------------------------------------- */
+const typeDefs = gql`
+  enum Mode {
+    PERSONAL
+    PROFESSIONAL
+  }
+
+  scalar DateTime
+
+  type User {
+    id: ID!
+    email: String!
+    name: String
+    profile: Profile
+    posts: [Post!]
+    events: [Event!]
+    followersCount: Int!
+    followingCount: Int!
+    token: String
+    refreshToken: String
+  }
+
+  type Profile {
+    id: ID!
+    bio: String
+    avatarUrl: String
+    location: String
+    mode: Mode
+    skills: [String!]
+  }
+
+  type Post {
+    id: ID!
+    title: String!
+    content: String
+    imageUrl: String
+    author: User!
+    comments: [Comment!]
+    likes: [Like!]
+    createdAt: String!
+  }
+
+  type Event {
+    id: ID!
+    title: String!
+    description: String
+    date: String!
+    location: String
+    bannerUrl: String
+    host: User!
+    attendees: [Attendee!]
+    comments: [Comment!]
+    likes: [Like!]
+  }
+
+  type Comment {
+    id: ID!
+    content: String!
+    author: User!
+    createdAt: String!
+  }
+
+  type Like {
+    id: ID!
+    user: User!
+    createdAt: String!
+  }
+
+  type Notification {
+    id: ID!
+    type: String!
+    message: String!
+    read: Boolean!
+    createdAt: String!
+    actor: User
+  }
+
+  type Attendee {
+    id: ID!
+    user: User!
+    joinedAt: String
+  }
+
+  type Query {
+    users: [User!]!
+    posts: [Post!]!
+    events: [Event!]!
+    feed(limit: Int = 20, cursor: String): [Post!]!
+    notifications: [Notification!]!
+    unreadNotifications: [Notification!]!
+    me: User
+    userById(id: ID!): User
+  }
+
+  type Mutation {
+    # Auth
+    register(email: String!, name: String, password: String!): User!
+    verifyEmail(token: String!): Boolean!
+    login(email: String!, password: String!): User!
+    refreshToken(refreshToken: String!): User!
+    logout(refreshToken: String!): Boolean!
+
+    # Password reset
+    requestPasswordReset(email: String!): Boolean!
+    resetPassword(token: String!, newPassword: String!): Boolean!
+
+    # File uploads
+    uploadImage(filename: String!, fileData: String!): String!
+
+    # Profile
+    updateProfile(bio: String, avatarUrl: String, location: String, mode: Mode, skills: [String!]): Profile!
+
+    # Social: Posts
+    createPost(title: String!, content: String, authorId: String!): Post!
+    addCommentToPost(postId: ID!, content: String!): Comment!
+    likePost(postId: ID!): Boolean!
+
+    # Social: Events
+    createEvent(title: String!, description: String, date: String!, location: String, hostId: String!): Event!
+    addCommentToEvent(eventId: ID!, content: String!): Comment!
+    likeEvent(eventId: ID!): Boolean!
+
+    # Follows
+    followUser(targetUserId: ID!): Boolean!
+    unfollowUser(targetUserId: ID!): Boolean!
+
+    # Notifications
+    markNotificationRead(id: ID!): Boolean!
+    markAllNotificationsRead: Boolean!
+  }
+`;
+
+/* -----------------------------------------------------
+ *  Helpers
+ * --------------------------------------------------- */
+const hashPassword = (password: string) => bcrypt.hash(password, 10);
+const comparePassword = (plain: string, hashed: string) => bcrypt.compare(plain, hashed);
+const createToken = (userId: string) => jwt.sign({ userId }, JWT_SECRET, { expiresIn: "7d" });
+const verifyToken = (token: string) => {
+  try {
+    return (jwt.verify(token, JWT_SECRET) as any).userId;
+  } catch {
+    return null;
+  }
+};
+
+// Upload helper (Node 18+ global fetch)
+const uploadToVercelBlob = async (filename: string, fileData: string): Promise<string> => {
+  if (!process.env.BLOB_READ_WRITE_TOKEN)
+    throw new Error("Missing BLOB_READ_WRITE_TOKEN in .env");
+
+  const res = await fetch("https://blob.vercel-storage.com/api/blob", {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${process.env.BLOB_READ_WRITE_TOKEN}`,
+      "x-vercel-filename": filename,
+      "Content-Type": "application/octet-stream",
+    },
+    body: Buffer.from(fileData, "base64"),
+  });
+
+  const data = (await res.json()) as { url?: string; downloadUrl?: string; error?: { message?: string } };
+  if (!res.ok) throw new Error(`Upload failed: ${data.error?.message || "Unknown error"}`);
+  return data.url || data.downloadUrl || "";
+};
+
+// convenience
+const ensureAuth = (ctx: any) => {
+  if (!ctx.userId) throw new Error("Not authenticated");
+  return ctx.userId as string;
+};
+
+// AI Feed Suggestions (mock)
+const generateSmartFeedSuggestions = async (userId: string) => {
+  // Mock AI suggestions - can be replaced with actual AI integration later
+  return [
+    { type: "CONNECT", message: "Connect with professionals near you", priority: 1 },
+    { type: "EVENT", message: "Join trending events in your field", priority: 2 },
+    { type: "ENGAGEMENT", message: "Engage with popular posts this week", priority: 3 },
+  ];
+};
+
+/* -----------------------------------------------------
+ *  Resolvers
+ * --------------------------------------------------- */
+const resolvers = {
+  Query: {
+    users: () =>
+      prisma.user.findMany({
+        include: { profile: true },
+      }),
+
+    posts: () =>
+      prisma.post.findMany({
+        include: { author: true, comments: { include: { author: true } }, likes: { include: { user: true } } },
+        orderBy: { createdAt: "desc" },
+      }),
+
+    events: () =>
+      prisma.event.findMany({
+        include: {
+          host: true,
+          attendees: { include: { user: true } },
+          comments: { include: { author: true } },
+          likes: { include: { user: true } },
+        },
+        orderBy: { date: "desc" },
+      }),
+
+    // Simple, cursor-by-createdAt feed (followed users + self)
+    feed: async (_: unknown, { limit = 20, cursor }: { limit?: number; cursor?: string }, ctx: any) => {
+      const userId = ensureAuth(ctx);
+
+      // who I follow
+      const following = await (prisma as any).follow.findMany({
+        where: { followerId: userId },
+        select: { followingId: true },
+      });
+      const authorIds = [userId, ...following.map((f: { followingId: string }) => f.followingId)];
+
+      const where: any = { authorId: { in: authorIds } };
+      if (cursor) where.createdAt = { lt: new Date(cursor) };
+
+      const posts = await prisma.post.findMany({
+        where,
+        include: { author: true, comments: { include: { author: true } }, likes: { include: { user: true } } },
+        orderBy: { createdAt: "desc" },
+        take: Math.min(limit, 50),
+      });
+
+      return posts;
+    },
+
+    notifications: async (_: unknown, __: unknown, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      return prisma.notification.findMany({
+        where: { userId },
+        include: { actor: true },
+        orderBy: { createdAt: "desc" },
+      });
+    },
+
+    unreadNotifications: async (_: unknown, __: unknown, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      return prisma.notification.findMany({
+        where: { userId, read: false },
+        include: { actor: true },
+        orderBy: { createdAt: "desc" },
+      });
+    },
+
+    me: async (_: unknown, __: unknown, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      return prisma.user.findUnique({ where: { id: userId }, include: { profile: true } });
+    },
+
+    userById: (_: unknown, { id }: { id: string }) =>
+      prisma.user.findUnique({ where: { id }, include: { profile: true } }),
+  },
+
+  User: {
+    followersCount: (parent: any) =>
+      (prisma as any).follow.count({ where: { followingId: parent.id } }),
+    followingCount: (parent: any) =>
+      (prisma as any).follow.count({ where: { followerId: parent.id } }),
+  },
+
+  Mutation: {
+    /* ---------- Registration & Verification ---------- */
+    register: async (_: unknown, { email, name, password }: any) => {
+      const hashed = await hashPassword(password);
+      const user = await prisma.user.create({ data: { email, name, password: hashed } });
+
+      const token = crypto.randomBytes(32).toString("hex");
+      await prisma.emailVerificationToken.create({
+        data: { token, userId: user.id, expiresAt: new Date(Date.now() + 1000 * 60 * 60) },
+      });
+
+      await sendEmailVerificationEmail(email, token);
+      const access = createToken(user.id);
+      const refresh = crypto.randomBytes(40).toString("hex");
+
+      await prisma.refreshToken.create({
+        data: { token: refresh, userId: user.id, expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 30) },
+      });
+
+      return { ...user, token: access, refreshToken: refresh };
+    },
+
+    verifyEmail: async (_: unknown, { token }: { token: string }) => {
+      const record = await prisma.emailVerificationToken.findUnique({ where: { token } });
+      if (!record || record.expiresAt < new Date()) throw new Error("Invalid or expired token");
+
+      // optional: mark verified via profile flag/note
+      await prisma.profile.upsert({
+        where: { userId: record.userId },
+        update: { bio: "✅ Verified Account" },
+        create: { userId: record.userId, bio: "✅ Verified Account" },
+      });
+
+      await prisma.emailVerificationToken.delete({ where: { token } });
+      return true;
+    },
+
+    /* ---------- Auth ---------- */
+    login: async (_: unknown, { email, password }: any) => {
+      const user = await prisma.user.findUnique({ where: { email } });
+      if (!user) throw new Error("User not found");
+      const valid = await comparePassword(password, user.password || "");
+      if (!valid) throw new Error("Invalid password");
+
+      const token = createToken(user.id);
+      const refreshToken = crypto.randomBytes(40).toString("hex");
+
+      await prisma.refreshToken.create({
+        data: { token: refreshToken, userId: user.id, expiresAt: new Date(Date.now() + 1000 * 60 * 60 * 24 * 30) },
+      });
+
+      return { ...user, token, refreshToken };
+    },
+
+    refreshToken: async (_: unknown, { refreshToken }: { refreshToken: string }) => {
+      const record = await prisma.refreshToken.findUnique({
+        where: { token: refreshToken },
+        include: { user: true },
+      });
+      if (!record || new Date() > record.expiresAt) throw new Error("Invalid or expired refresh token");
+      return { ...record.user, token: createToken(record.userId) };
+    },
+
+    logout: async (_: unknown, { refreshToken }: { refreshToken: string }) => {
+      await prisma.refreshToken.deleteMany({ where: { token: refreshToken } });
+      return true;
+    },
+
+    /* ---------- Password Reset ---------- */
+    requestPasswordReset: async (_: unknown, { email }: { email: string }) => {
+      const user = await prisma.user.findUnique({ where: { email } });
+      if (!user) return true;
+      const token = crypto.randomBytes(32).toString("hex");
+
+      await prisma.passwordResetToken.create({
+        data: { token, userId: user.id, expiresAt: new Date(Date.now() + 1000 * 60 * 10) },
+      });
+
+      await sendPasswordResetEmail(email, token);
+      return true;
+    },
+
+    resetPassword: async (_: unknown, { token, newPassword }: { token: string; newPassword: string }) => {
+      const record = await prisma.passwordResetToken.findUnique({ where: { token } });
+      if (!record || record.expiresAt < new Date()) throw new Error("Invalid or expired token");
+
+      const hashed = await hashPassword(newPassword);
+      await prisma.user.update({ where: { id: record.userId }, data: { password: hashed } });
+      await prisma.passwordResetToken.delete({ where: { token } });
+      return true;
+    },
+
+    /* ---------- Profile ---------- */
+    updateProfile: async (_: unknown, args: { bio?: string; avatarUrl?: string; location?: string; mode?: "PERSONAL" | "PROFESSIONAL"; skills?: string[] }, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      const { bio, avatarUrl, location, mode, skills } = args;
+
+      const profile = await prisma.profile.upsert({
+        where: { userId },
+        update: { bio, avatarUrl, location, mode, skills },
+        create: { userId, bio, avatarUrl, location, mode, skills: skills ?? [] },
+      });
+
+      return profile;
+    },
+
+    /* ---------- Posts ---------- */
+    createPost: async (_: unknown, { title, content, authorId }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      if (userId !== authorId) throw new Error("Not allowed");
+      return prisma.post.create({ data: { title, content, authorId } });
+    },
+
+    addCommentToPost: async (_: unknown, { postId, content }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      const comment = await prisma.comment.create({
+        data: { content, authorId: userId, postId },
+        include: { author: true },
+      });
+
+      const post = await prisma.post.findUnique({ where: { id: postId } });
+      if (post && post.authorId !== userId) {
+        await prisma.notification.create({
+          data: {
+            type: "COMMENT",
+            message: "Someone commented on your post",
+            userId: post.authorId,
+            actorId: userId,
+            postId,
+          },
+        });
+      }
+      return comment;
+    },
+
+    likePost: async (_: unknown, { postId }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      const existing = await prisma.like.findFirst({ where: { userId, postId } });
+      if (existing) {
+        await prisma.like.delete({ where: { id: existing.id } });
+        return false;
+      }
+      await prisma.like.create({ data: { userId, postId } });
+
+      const post = await prisma.post.findUnique({ where: { id: postId } });
+      if (post && post.authorId !== userId) {
+        await prisma.notification.create({
+          data: {
+            type: "LIKE",
+            message: "Someone liked your post",
+            userId: post.authorId,
+            actorId: userId,
+            postId,
+          },
+        });
+      }
+      return true;
+    },
+
+    /* ---------- Events ---------- */
+    createEvent: async (_: unknown, { title, description, date, location, hostId }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      if (userId !== hostId) throw new Error("Not allowed");
+      return prisma.event.create({ data: { title, description, date: new Date(date), location, hostId } });
+    },
+
+    addCommentToEvent: async (_: unknown, { eventId, content }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      const comment = await prisma.comment.create({
+        data: { content, authorId: userId, eventId },
+        include: { author: true },
+      });
+
+      const event = await prisma.event.findUnique({ where: { id: eventId } });
+      if (event && event.hostId !== userId) {
+        await prisma.notification.create({
+          data: {
+            type: "COMMENT",
+            message: "Someone commented on your event",
+            userId: event.hostId,
+            actorId: userId,
+            eventId,
+          },
+        });
+      }
+      return comment;
+    },
+
+    likeEvent: async (_: unknown, { eventId }: any, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      const existing = await prisma.like.findFirst({ where: { userId, eventId } });
+      if (existing) {
+        await prisma.like.delete({ where: { id: existing.id } });
+        return false;
+      }
+      await prisma.like.create({ data: { userId, eventId } });
+
+      const event = await prisma.event.findUnique({ where: { id: eventId } });
+      if (event && event.hostId !== userId) {
+        await prisma.notification.create({
+          data: {
+            type: "LIKE",
+            message: "Someone liked your event",
+            userId: event.hostId,
+            actorId: userId,
+            eventId,
+          },
+        });
+      }
+      return true;
+    },
+
+    /* ---------- Follows ---------- */
+    followUser: async (_: unknown, { targetUserId }: { targetUserId: string }, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      if (userId === targetUserId) throw new Error("Cannot follow yourself");
+
+      const exists = await (prisma as any).follow.findUnique({
+        where: { followerId_followingId: { followerId: userId, followingId: targetUserId } },
+      });
+      if (exists) return true;
+
+      await (prisma as any).follow.create({ data: { followerId: userId, followingId: targetUserId } });
+
+      // notify target
+      await prisma.notification.create({
+        data: {
+          type: "FOLLOW",
+          message: "Someone started following you",
+          userId: targetUserId,
+          actorId: userId,
+        },
+      });
+      return true;
+    },
+
+    unfollowUser: async (_: unknown, { targetUserId }: { targetUserId: string }, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      await (prisma as any).follow.deleteMany({ where: { followerId: userId, followingId: targetUserId } });
+      return true;
+    },
+
+    /* ---------- Notifications ---------- */
+    markNotificationRead: async (_: unknown, { id }: { id: string }, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      await prisma.notification.update({
+        where: { id },
+        data: { read: true },
+      });
+      return true;
+    },
+
+    markAllNotificationsRead: async (_: unknown, __: unknown, ctx: any) => {
+      const userId = ensureAuth(ctx);
+      await prisma.notification.updateMany({
+        where: { userId, read: false },
+        data: { read: true },
+      });
+      return true;
+    },
+  },
+};
+
+/* -----------------------------------------------------
+ *  Apollo Server
+ * --------------------------------------------------- */
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  context: ({ req }) => {
+    const header = req.headers.authorization ?? "";
+    const token = header.startsWith("Bearer ") ? header.slice(7) : header;
+    const userId = token ? verifyToken(token) : null;
+    return { userId, req };
+  },
+  csrfPrevention: true,
+  cache: "bounded",
+});
+
+server
+  .listen({ port: Number(process.env.PORT) || 4000 })
+  .then(({ url }) => console.log(`🚀 Uniteo backend (Social Layer) running at ${url}`))
+  .catch((err) => console.error("❌ Server start failed:", err));

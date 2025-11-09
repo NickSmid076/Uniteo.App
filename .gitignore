@@ -1,0 +1,15 @@
+# Node
+node_modules
+dist
+
+# Env files
+.env
+.env.local
+
+# Prisma
+backend/prisma/dev.db
+backend/prisma/migrations
+
+# Logs and system
+*.log
+.DS_Store
